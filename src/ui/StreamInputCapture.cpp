@@ -18,6 +18,7 @@
 #include <format>
 #include <future>
 #include <thread>
+#include <unordered_map>
 #pragma comment(lib,"imm32.lib")
 
 #include "veyra/Log.h"
@@ -213,9 +214,9 @@ Mapper::Tuning newProfileTuning() {
 // keyboard messages on the editor path and never receives mapped game events.
 struct StreamInputCapture::ConsoleInputWorker {
     ConsoleInputWorker(StreamInputCapture& owner, HWND target, std::shared_ptr<remoteplay::MappedController> mapped,
-                       int unlock, int quick, uint64_t nativeTarget, bool preview)
+                       int unlock, int quick, uint64_t nativeTarget, bool preview, bool absoluteCompat)
         : owner(owner), target(target), mapped(std::move(mapped)), unlock(unlock), quick(quick),
-          nativeTarget(nativeTarget), preview(preview) {}
+          nativeTarget(nativeTarget), preview(preview), absoluteCompat(absoluteCompat) {}
 
     bool start() {
         std::promise<bool> ready;
@@ -256,8 +257,8 @@ struct StreamInputCapture::ConsoleInputWorker {
         if (threadId) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
         thread.join();
         veyra::log::info("console-input", std::format(
-            "raw mouse reports={} queue maxMs={} staleDropped={} maxDeliveryGapUs={}",
-            reports, maxQueueMs, staleReports, maxDeliveryGapUs));
+            "raw mouse reports={} absoluteReports={} absoluteForwarded={} queue maxMs={} staleDropped={} maxDeliveryGapUs={}",
+            reports, absoluteReports, absoluteForwarded, maxQueueMs, staleReports, maxDeliveryGapUs));
     }
 
 private:
@@ -322,7 +323,7 @@ private:
         mapped->press(key, down, stamp);
     }
 
-    void mouse(const RAWMOUSE& raw, int64_t stamp, DWORD lag) {
+    void mouse(HANDLE device, const RAWMOUSE& raw, int64_t stamp, DWORD lag) {
         constexpr int keys[] = {Mapper::MouseLeft, Mapper::MouseMiddle, Mapper::MouseRight,
                                 Mapper::MouseBack, Mapper::MouseForward};
         constexpr USHORT down[] = {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
@@ -365,14 +366,39 @@ private:
                                          : (delta > 0 ? Mapper::WheelUp : Mapper::WheelDown),
                               std::clamp(std::abs(delta) / WHEEL_DELTA, 1, 16), stamp);
         }
-        if ((raw.usFlags & MOUSE_MOVE_ABSOLUTE) || (!raw.lLastX && !raw.lLastY)) return;
+        const bool absolute = (raw.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+        LONG dx = raw.lLastX, dy = raw.lLastY;
+        if (absolute) {
+            ++absoluteReports;
+            if (!absoluteCompat) return;
+            const bool desktop = (raw.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+            const int width = GetSystemMetrics(desktop ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+            const int height = GetSystemMetrics(desktop ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+            auto& previous = absolutePositions[device];
+            if (width <= 0 || height <= 0 || dx < 0 || dx > 65535 || dy < 0 || dy > 65535 || lag > 40) {
+                previous.valid = false;
+                return;
+            }
+            const LONG x = MulDiv(dx, width - 1, 65535);
+            const LONG y = MulDiv(dy, height - 1, 65535);
+            const bool valid = previous.valid && previous.desktop == desktop &&
+                previous.width == width && previous.height == height;
+            dx = x - previous.x;
+            dy = y - previous.y;
+            previous = {x, y, width, height, desktop, true};
+            if (!valid) return; // First sample only establishes a baseline.
+        } else if (absoluteCompat) {
+            absolutePositions.erase(device);
+        }
+        if (!dx && !dy) return;
         maxQueueMs = std::max(maxQueueMs, lag);
         if (lag > 40) { ++staleReports; return; }
         if (lastDeliveryUs && stamp - lastDeliveryUs <= 100000)
             maxDeliveryGapUs = std::max(maxDeliveryGapUs, stamp - lastDeliveryUs);
         lastDeliveryUs = stamp;
         ++reports;
-        mapped->move(raw.lLastX, raw.lLastY, stamp);
+        if (absolute) ++absoluteForwarded;
+        mapped->move(dx, dy, stamp);
     }
 
     void input(LPARAM data) {
@@ -386,7 +412,7 @@ private:
         const DWORD lag = age < 0x80000000u ? age : 0;
         const auto stamp = nowUs();
         if (raw.header.dwType == RIM_TYPEKEYBOARD) keyboard(raw.data.keyboard, stamp);
-        else if (raw.header.dwType == RIM_TYPEMOUSE) mouse(raw.data.mouse, stamp, lag);
+        else if (raw.header.dwType == RIM_TYPEMOUSE) mouse(raw.header.hDevice, raw.data.mouse, stamp, lag);
     }
 
     StreamInputCapture& owner;
@@ -395,6 +421,14 @@ private:
     int unlock, quick, quickDown = 0;
     uint64_t nativeTarget = 0;
     bool preview = false;
+    bool absoluteCompat = false;
+    struct AbsolutePosition {
+        LONG x = 0, y = 0;
+        int width = 0, height = 0;
+        bool desktop = false, valid = false;
+    };
+    std::unordered_map<HANDLE, AbsolutePosition> absolutePositions;
+    uint64_t absoluteReports = 0, absoluteForwarded = 0;
     uint8_t buttons = 0;
     bool active = true;
     std::array<bool, 256> pressed{};
@@ -480,7 +514,7 @@ bool StreamInputCapture::begin(Route route) {
             return GetAncestor(GetForegroundWindow(), GA_ROOT) == window;
         });
         auto worker = std::make_unique<ConsoleInputWorker>(*this, window, mapped, mapper_.tuning().unlock,
-            quickKey_, native ? destination : 0, route == Route::Preview);
+            quickKey_, native ? destination : 0, route == Route::Preview, route == Route::Ps5);
         if (!worker->start()) {
             veyra::log::warn("console-input", "Raw keyboard and mouse registration failed");
             return false;
